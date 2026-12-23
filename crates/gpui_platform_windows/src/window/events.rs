@@ -99,6 +99,7 @@ impl WindowsWindowInner {
             // So, let's eagerly activate the window.
             WM_MOUSEACTIVATE => Some(MA_ACTIVATE as isize),
             WM_ACTIVATE => self.handle_activate_msg(wparam),
+            WM_NCACTIVATE => self.handle_nc_activate_msg(wparam),
             WM_CREATE => self.handle_create_msg(handle),
             WM_MOVE => self.handle_move_msg(handle),
             WM_SIZE => self.handle_size_msg(wparam),
@@ -294,7 +295,7 @@ impl WindowsWindowInner {
         None
     }
 
-    fn handle_timer_msg(&self, handle: HWND, wparam: WPARAM) -> Option<isize> {
+    fn handle_timer_msg(self: &Rc<Self>, handle: HWND, wparam: WPARAM) -> Option<isize> {
         if wparam.0 == SIZE_MOVE_LOOP_TIMER_ID {
             if let Some(platform) = self.resources.platform.upgrade() {
                 platform.drain_during_resize();
@@ -305,7 +306,11 @@ impl WindowsWindowInner {
         }
     }
 
-    fn handle_paint_msg(&self, handle: HWND) -> Option<isize> {
+    fn handle_paint_msg(self: &Rc<Self>, handle: HWND) -> Option<isize> {
+        if self.state.awaits_foreground.get() && self.is_active() {
+            self.state.awaits_foreground.set(false);
+            self.report_activation(true);
+        }
         self.draw_window(handle, false)
     }
 
@@ -1001,7 +1006,30 @@ impl WindowsWindowInner {
 
     fn handle_activate_msg(self: &Rc<Self>, wparam: WPARAM) -> Option<isize> {
         let activated = wparam.loword() > 0;
+        // Windows sends the same message when it denies the window the foreground.
+        let awaits_foreground = activated && !self.is_active();
+        let awaited_foreground = self.state.awaits_foreground.replace(awaits_foreground);
+        // A window that only waited was never reported as active.
+        if !awaits_foreground && (activated || !awaited_foreground) {
+            self.report_activation(activated);
+        }
+        None
+    }
 
+    fn handle_nc_activate_msg(&self, wparam: WPARAM) -> Option<isize> {
+        // A window that is already active in its thread gets no other message once it reaches
+        // the foreground. A click on another window of the thread passes through this one first,
+        // so wait for a paint: Windows sends it after the click, unlike posted messages.
+        if wparam.loword() != 0 && self.state.awaits_foreground.get() {
+            // SAFETY: The window is live, and no rectangle means its whole client area.
+            unsafe { InvalidateRect(Some(self.hwnd), None, false) }
+                .ok()
+                .log_err();
+        }
+        None
+    }
+
+    fn report_activation(self: &Rc<Self>, activated: bool) {
         let this = self.clone();
 
         if !activated && let Some(platform) = self.resources.platform.upgrade() {
@@ -1054,8 +1082,6 @@ impl WindowsWindowInner {
                 }
             })
             .detach();
-
-        None
     }
 
     fn handle_wm_getobject(&self, wparam: WPARAM, lparam: LPARAM) -> Option<isize> {

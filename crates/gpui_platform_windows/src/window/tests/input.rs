@@ -1,18 +1,19 @@
 use super::{
-    super::WindowsDragDropHandler, drop_files_global, inspect_window_on, with_custom_title_bar,
+    super::WindowsDragDropHandler, drop_files_global, inspect_window_on, private_desktop,
+    with_custom_title_bar,
 };
 use crate::{WindowsPlatform, window::WindowsWindowInner};
 use futures::{FutureExt, StreamExt, channel::mpsc};
 use gpui::{
-    App, Bounds, DispatchEventResult, FileDragPaths, FileDropEvent, InputHandler, MouseButton,
-    Pixels, PlatformInput, PlatformInputHandler, Point, ScrollDelta, ScrollSource, UTF16Selection,
-    Window, WindowBounds, point, px,
+    App, AppContext, AsyncWindowContext, Bounds, DispatchEventResult, Entity, FileDragPaths,
+    FileDropEvent, InputHandler, MouseButton, Pixels, PlatformInput, PlatformInputHandler, Point,
+    ScrollDelta, ScrollSource, Subscription, UTF16Selection, Window, WindowBounds, point, px,
 };
 use std::{cell::RefCell, mem::ManuallyDrop, ops::Range, path::PathBuf, rc::Rc};
 use windows::{
     Win32::{
-        Foundation::{HGLOBAL, LPARAM, POINT, POINTL, WPARAM},
-        Graphics::Gdi::ClientToScreen,
+        Foundation::{HGLOBAL, HWND, LPARAM, POINT, POINTL, WPARAM},
+        Graphics::Gdi::{ClientToScreen, GetUpdateRect, ValidateRect},
         System::{
             Com::{
                 DVASPECT_CONTENT, FORMATETC, IDataObject, STGMEDIUM, STGMEDIUM_0, TYMED_HGLOBAL,
@@ -25,7 +26,7 @@ use windows::{
             SystemServices::{MK_CONTROL, MK_LBUTTON, MK_RBUTTON, MK_SHIFT, MK_XBUTTON1},
         },
         UI::{
-            Input::KeyboardAndMouse::{GetCapture, VK_F8},
+            Input::KeyboardAndMouse::{GetActiveWindow, GetCapture, VK_F8},
             Shell::SHCreateDataObject,
             WindowsAndMessaging::*,
         },
@@ -154,6 +155,112 @@ fn held_modifiers_are_released_when_the_window_loses_focus() -> anyhow::Result<(
     assert_eq!(held, Modifiers::control());
     assert_eq!(released, Modifiers::none());
     Ok(())
+}
+
+/// Asks for the foreground where Windows denies it. Returns what activation observers see.
+async fn deny_activation(
+    cx: &mut AsyncWindowContext,
+    hwnd: HWND,
+) -> anyhow::Result<(Rc<RefCell<Vec<bool>>>, Entity<Subscription>)> {
+    let reported = Rc::new(RefCell::new(Vec::new()));
+    let observer = cx.update(|window, cx| {
+        let reported = reported.clone();
+        cx.new(|cx| {
+            cx.observe_window_activation(window, move |_, window, _| {
+                reported.borrow_mut().push(window.is_window_active());
+            })
+        })
+    })?;
+    cx.update(|window, _| window.activate_window())?;
+    ensure_reported(cx, &reported, &[]).await?;
+    // SAFETY: GetActiveWindow only queries the calling thread.
+    anyhow::ensure!(unsafe { GetActiveWindow() } == hwnd);
+    Ok((reported, observer))
+}
+
+async fn ensure_reported(
+    cx: &AsyncWindowContext,
+    reported: &RefCell<Vec<bool>>,
+    expected: &[bool],
+) -> anyhow::Result<()> {
+    // A request and its notification each run in a foreground task.
+    for _ in 0..2 {
+        cx.spawn(async |_| {}).await;
+    }
+    anyhow::ensure!(*reported.borrow() == expected, "{:?}", reported.borrow());
+    Ok(())
+}
+
+fn send(hwnd: HWND, message: u32, wparam: usize) {
+    // SAFETY: The message goes to the test's own live window and carries no pointer.
+    unsafe { SendMessageW(hwnd, message, Some(WPARAM(wparam)), Some(LPARAM(0))) };
+}
+
+/// Lets the test choose when the paint comes. Fails if the window isn't waiting for one.
+fn hold_paint(hwnd: HWND) -> anyhow::Result<()> {
+    // SAFETY: Both calls only reach the test's own live window and take no rectangle.
+    unsafe {
+        anyhow::ensure!(GetUpdateRect(hwnd, None, false).as_bool());
+        ValidateRect(Some(hwnd), None).ok()?;
+    }
+    Ok(())
+}
+
+/// Windows activates a window in its thread even when another window stays in the foreground.
+/// The keys go to the foreground window, so the activated one is not active yet.
+#[test]
+fn window_is_active_only_in_the_foreground() -> anyhow::Result<()> {
+    // Windows never lets a window on a desktop without input into the foreground.
+    let _desktop = private_desktop()?;
+    let platform = Rc::new(WindowsPlatform::for_window_tests()?);
+    inspect_window_on(
+        platform.clone(),
+        WindowBounds::Windowed,
+        None,
+        async move |cx, hwnd, _| {
+            let inner = platform.window_for_test(hwnd).unwrap();
+            let (reported, _observer) = deny_activation(cx, hwnd).await?;
+            // Flashing the caption draws the frame as active. Reaching the foreground does too,
+            // and Windows sends nothing else to a window that its thread had active.
+            send(hwnd, WM_NCACTIVATE, 1);
+            send(hwnd, WM_PAINT, 0);
+            ensure_reported(cx, &reported, &[]).await?;
+
+            inner.enter_foreground_for_test();
+            send(hwnd, WM_NCACTIVATE, 1);
+            hold_paint(hwnd)?;
+            for _ in 0..2 {
+                send(hwnd, WM_PAINT, 0);
+                ensure_reported(cx, &reported, &[true]).await?;
+            }
+            Ok(())
+        },
+    )?
+}
+
+/// A click on another window of the thread first brings the thread to the foreground, together
+/// with the window it had active, and only then activates the clicked one.
+#[test]
+fn window_passed_on_the_way_to_another_is_not_reported() -> anyhow::Result<()> {
+    let _desktop = private_desktop()?;
+    let platform = Rc::new(WindowsPlatform::for_window_tests()?);
+    inspect_window_on(
+        platform.clone(),
+        WindowBounds::Windowed,
+        None,
+        async move |cx, hwnd, _| {
+            let inner = platform.window_for_test(hwnd).unwrap();
+            let (reported, _observer) = deny_activation(cx, hwnd).await?;
+            inner.enter_foreground_for_test();
+            send(hwnd, WM_NCACTIVATE, 1);
+            hold_paint(hwnd)?;
+            // Windows hands out posted messages, which run foreground tasks, before the click.
+            ensure_reported(cx, &reported, &[]).await?;
+            send(hwnd, WM_ACTIVATE, WA_INACTIVE as usize);
+            send(hwnd, WM_PAINT, 0);
+            ensure_reported(cx, &reported, &[]).await
+        },
+    )?
 }
 
 #[test]

@@ -370,6 +370,8 @@ impl WindowsPlatform {
         }
     }
 
+    /// The active window of this thread, even while another app is in the foreground. New windows,
+    /// dialogs and app actions belong to it. `WindowsWindowInner::is_active` tells who has the keys.
     fn active_window_inner(&self) -> Option<Rc<WindowsWindowInner>> {
         // SAFETY: GetActiveWindow queries the calling UI thread.
         self.inner.windows.get(unsafe { GetActiveWindow() })
@@ -2327,6 +2329,7 @@ mod tests {
                             // Let the activation tasks run while the adapter is still busy,
                             // without recursively polling the foreground executor.
                             let _in_use = inner.hold_accessibility_adapter();
+                            inner.enter_foreground_for_test();
                             activate(WA_INACTIVE);
                             cx.spawn(async |_| {}).await;
                             activate(WA_ACTIVE);

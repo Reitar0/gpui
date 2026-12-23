@@ -176,6 +176,11 @@ struct WindowsWindowState {
     pending_surrogate: Cell<Option<u16>>,
     last_reported_modifiers: Cell<Option<Modifiers>>,
     last_reported_capslock: Cell<Option<Capslock>>,
+    /// Windows activated the window in this thread, but another one is still in the foreground.
+    awaits_foreground: Cell<bool>,
+    /// Tests must not take the real foreground from the user.
+    #[cfg(test)]
+    foreground_for_test: Cell<bool>,
     hovered: Cell<bool>,
     mouse_tracking: Cell<Option<TRACKMOUSEEVENT_FLAGS>>,
     last_visibility: Cell<Option<WindowVisibility>>,
@@ -282,6 +287,9 @@ impl WindowsWindowState {
             pending_surrogate: Cell::new(pending_surrogate),
             last_reported_modifiers: Cell::new(last_reported_modifiers),
             last_reported_capslock: Cell::new(last_reported_capslock),
+            awaits_foreground: Cell::new(false),
+            #[cfg(test)]
+            foreground_for_test: Cell::new(false),
             hovered: Cell::new(hovered),
             mouse_tracking: Cell::new(None),
             last_visibility: Cell::new(None),
@@ -532,6 +540,11 @@ impl WindowsWindowInner {
     }
 
     #[cfg(test)]
+    pub(crate) fn enter_foreground_for_test(&self) {
+        self.state.foreground_for_test.set(true);
+    }
+
+    #[cfg(test)]
     pub(crate) fn hold_accessibility_adapter(&self) -> impl Drop + '_ {
         let a11y = &self.state.a11y;
         let adapter = a11y.adapter.borrow_mut();
@@ -764,9 +777,15 @@ impl WindowsWindowInner {
                 .is_some_and(|window| std::ptr::eq(window.as_ref(), self))
     }
 
+    /// Whether the window gets the keys. `GetActiveWindow` can't tell: it also returns a window
+    /// of this thread while another app is in the foreground.
     fn is_active(&self) -> bool {
-        // SAFETY: GetActiveWindow only queries the calling UI thread.
-        self.hwnd == unsafe { GetActiveWindow() }
+        #[cfg(test)]
+        if self.state.foreground_for_test.get() {
+            return true;
+        }
+        // SAFETY: GetForegroundWindow has no arguments and only returns a handle to compare.
+        self.hwnd == unsafe { GetForegroundWindow() }
     }
 
     fn is_popup(&self) -> bool {
@@ -4007,6 +4026,7 @@ pub(crate) mod tests {
                         let notified = notified.clone();
                         move |_| notified.set(true)
                     })));
+                inner.enter_foreground_for_test();
                 // SAFETY: Both the scalar activation message and destruction target this
                 // thread's live window before its queued focus notification can run.
                 unsafe {
